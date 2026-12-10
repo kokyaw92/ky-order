@@ -1,0 +1,16 @@
+{
+  "name": "KY Enterprise Order",
+  "short_name": "KY Order",
+  "description": "Order drinks and daily essentials from Ky Enterprise",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F7F5F3",
+  "theme_color": "#D32F2F",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
