@@ -20,6 +20,7 @@ const S = {
   error: '',
   seller: isSeller(),
   orderFilter: null,
+  reportKind: 'today',
   checkout: {
     delivery: true,
     payment: 'Cash on delivery',
@@ -161,6 +162,7 @@ function paint() {
     case 'orders': body = ordersView(); break;
     case 'order': body = orderDetailView(); break;
     case 'admin': body = adminView(); break;
+    case 'report': body = reportsView(); break;
     default: body = shopView();
   }
   el('app').innerHTML = body + navBar();
@@ -422,11 +424,166 @@ function orderDetailView() {
             <button class="st-btn ${o.status === x.idx ? 'on' : ''}"
               style="--c:${x.color}" onclick="App.setStatus('${o.id}',${x.idx})">${x.label}</button>`).join('')}
         </div>
+        <button class="btn-ghost" onclick="App.printReceipt('${o.id}')">🖨️ Print receipt (小票)</button>
         <button class="btn-ghost danger" onclick="App.delOrder('${o.id}')">Delete order</button>
       </div>` : `<div class="card-box"><div class="box-title">Status</div>
         <div class="pill" style="color:${st.color};background:${st.color}1f">${st.label}</div></div>`}
     </div>
     <div style="height:24px"></div>`;
+}
+
+
+/* ============================ reports ============================ */
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+function dayKey(d) {
+  const x = new Date(d);
+  return `${x.getFullYear()}-${pad2(x.getMonth() + 1)}-${pad2(x.getDate())}`;
+}
+function startOfDay(d) {
+  const x = new Date(d);
+  x.setHours(0, 0, 0, 0);
+  return x;
+}
+function rangeStart(kind) {
+  const now = new Date();
+  const t = startOfDay(now);
+  if (kind === 'today') return t;
+  if (kind === 'week') { const y = new Date(t); y.setDate(y.getDate() - 6); return y; }
+  if (kind === 'month') return new Date(now.getFullYear(), now.getMonth(), 1);
+  return null; // all
+}
+
+function reportOrders(kind) {
+  const from = rangeStart(kind);
+  return S.orders.filter((o) => {
+    if (o.status === 3) return false; // cancelled
+    const t = new Date(o.createdAt).getTime();
+    return from ? t >= from.getTime() : true;
+  });
+}
+
+function reportData(kind) {
+  const list = reportOrders(kind);
+  const total = list.reduce((a, o) => a + Number(o.total || 0), 0);
+  const count = list.length;
+  const avg = count ? total / count : 0;
+  const byDay = {};
+  const byItem = {};
+  const byPay = {};
+  for (const o of list) {
+    const d = dayKey(o.createdAt);
+    byDay[d] = byDay[d] || { total: 0, count: 0 };
+    byDay[d].total += Number(o.total || 0);
+    byDay[d].count++;
+    const pay = o.payment || 'Unknown';
+    byPay[pay] = (byPay[pay] || 0) + Number(o.total || 0);
+    for (const it of (o.items || [])) {
+      const k = it.name || 'Item';
+      byItem[k] = byItem[k] || { qty: 0, total: 0 };
+      byItem[k].qty += Number(it.qty || 0);
+      byItem[k].total += Number(it.subtotal ?? (it.price * it.qty) ?? 0);
+    }
+  }
+  const days = Object.entries(byDay).sort((a, b) => a[0] < b[0] ? -1 : 1);
+  const items = Object.entries(byItem).sort((a, b) => b[1].total - a[1].total);
+  const pays = Object.entries(byPay).sort((a, b) => b[1] - a[1]);
+  return { list, total, count, avg, days, items, pays };
+}
+
+function reportsView() {
+  const kind = S.reportKind || 'today';
+  const r = reportData(kind);
+  const maxDay = Math.max(1, ...r.days.map(([, d]) => d.total));
+  const topItems = r.items.slice(0, 8);
+  const maxItem = Math.max(1, ...topItems.map(([, x]) => x.total));
+  const labels = { today: 'Today', week: '7 days', month: 'This month', all: 'All time' };
+
+  const dayBars = r.days.length ? r.days.slice(-7).map(([d, x]) => `
+    <div class="bar-row">
+      <span class="bl">${d.slice(5)}</span>
+      <div class="bar-track"><div class="bar-fill" style="width:${Math.round(x.total / maxDay * 100)}%"></div></div>
+      <span class="bv">${money(x.total)}</span>
+    </div>`).join('') : '<div class="empty-s">No sales yet</div>';
+
+  const itemRows = topItems.length ? topItems.map(([name, x]) => `
+    <div class="bar-row">
+      <span class="bl" title="${esc(name)}">${esc(name)}</span>
+      <div class="bar-track"><div class="bar-fill" style="width:${Math.round(x.total / maxItem * 100)}%"></div></div>
+      <span class="bv">${x.qty} ×</span>
+    </div>`).join('') : '<div class="empty-s">No items yet</div>';
+
+  return `<div class="page-head"><h1>Report</h1>
+      <button class="refresh" onclick="App.reload()">⟳</button></div>
+    <div class="list">
+      <div class="seg">
+        ${['today', 'week', 'month', 'all'].map((k) => `
+          <button class="${kind === k ? 'on' : ''}" onclick="App.setReport('${k}')">${labels[k]}</button>`).join('')}
+      </div>
+      <div class="money-grid">
+        <div class="money-tile"><div class="k">SALES</div><div class="v">${money(r.total)}</div></div>
+        <div class="money-tile"><div class="k">ORDERS</div><div class="v">${r.count}</div></div>
+        <div class="money-tile"><div class="k">AVG ORDER</div><div class="v">${money(r.avg)}</div></div>
+        <div class="money-tile"><div class="k">ITEMS SOLD</div><div class="v">${r.items.reduce((a, [, x]) => a + x.qty, 0)}</div></div>
+      </div>
+      <div class="card-box">
+        <div class="box-title">Sales by day</div>
+        ${dayBars}
+      </div>
+      <div class="card-box">
+        <div class="box-title">Top products</div>
+        ${itemRows}
+      </div>
+      <div class="card-box">
+        <div class="box-title">Payment</div>
+        ${r.pays.length ? r.pays.map(([k, v]) => `
+          <div class="kv"><span>${esc(k)}</span><b>${money(v)}</b></div>`).join('') : '<div class="empty-s">—</div>'}
+      </div>
+      <div class="card-box">
+        <div class="box-title">Export</div>
+        <button class="btn-ghost" onclick="App.exportReport()">⬇ Download CSV (${labels[kind]})</button>
+      </div>
+    </div>
+    <div style="height:24px"></div>`;
+}
+
+/* ============================ receipt ============================ */
+
+function receiptHtml(o) {
+  const shop = S.shop || {};
+  const lines = (o.items || []).map((it) => `
+    <div class="r-row">
+      <span class="r-n">${esc(it.name)}</span>
+      <span class="r-q">${it.qty}</span>
+      <span class="r-a">${Number(it.price).toFixed(2)}</span>
+      <span class="r-a">${Number(it.subtotal ?? it.price * it.qty).toFixed(2)}</span>
+    </div>`).join('');
+  const dt = new Date(o.createdAt);
+  const ds = isNaN(dt) ? '' : `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+  const fee = Math.max(0, Number(o.total || 0) - (o.items || []).reduce((a, it) => a + Number(it.subtotal ?? it.price * it.qty ?? 0), 0));
+  return `<div class="receipt">
+    <h2>${esc(shop.name || 'KY Enterprise')}</h2>
+    <div class="r-sub">${esc(shop.whatsapp || '')}</div>
+    <div class="r-hr"></div>
+    <div class="r-row"><span>Order</span><span>${esc(o.id)}</span></div>
+    <div class="r-row"><span>Date</span><span>${ds}</span></div>
+    <div class="r-row"><span>Name</span><span>${esc(o.customerName)}</span></div>
+    <div class="r-row"><span>Phone</span><span>${esc(o.phone)}</span></div>
+    <div class="r-row"><span>Method</span><span>${o.delivery ? 'Delivery' : 'Self pickup'}</span></div>
+    <div class="r-hr"></div>
+    <div class="r-row"><span class="r-n">Item</span><span class="r-q">Qty</span>
+      <span class="r-a">Price</span><span class="r-a">Total</span></div>
+    <div class="r-hr"></div>
+    ${lines}
+    <div class="r-hr"></div>
+    ${fee > 0.001 ? `<div class="r-row"><span>Delivery fee</span><span>${fee.toFixed(2)}</span></div>` : ''}
+    <div class="r-row r-big"><span>TOTAL</span><span>RM ${Number(o.total || 0).toFixed(2)}</span></div>
+    <div class="r-row"><span>Payment</span><span>${esc(o.payment || '')}</span></div>
+    ${o.note ? `<div class="r-hr"></div><div class="r-small">Note: ${esc(o.note)}</div>` : ''}
+    ${o.delivery ? `<div class="r-small">Address: ${esc(o.address)}</div>` : ''}
+    <div class="r-hr"></div>
+    <div class="r-c r-small">Thank you for your order!</div>
+  </div>`;
 }
 
 /* ---------- admin ---------- */
@@ -441,6 +598,12 @@ function adminView() {
         <div class="kv"><span>WhatsApp</span><b>${esc(S.shop.whatsapp || '—')}</b></div>
         <div class="kv"><span>Products</span><b>${S.products.length}</b></div>
         <div class="kv"><span>Orders</span><b>${S.orders.length} (${newCount} new)</b></div>
+      </div>
+      <div class="card-box">
+        <div class="box-title">Sales</div>
+        <button class="btn-primary" style="margin-bottom:8px" onclick="App.go('report')">📊 View sales report</button>
+        <div class="hint-sm">See how much you sold today, this week, this month or all time.
+          Also see which products sell best and download the data as a spreadsheet (CSV).</div>
       </div>
       <div class="card-box">
         <div class="box-title">Tip</div>
@@ -668,6 +831,40 @@ window.App = {
       const e = el('pinErr');
       if (e) e.textContent = '密码不对 / Wrong password';
     }
+  },
+
+  setReport(k) { S.reportKind = k; paint(); },
+
+  printReceipt(id) {
+    const o = S.orders.find((x) => x.id === id);
+    if (!o) return toast('Order not found');
+    S.printOrder = o;
+    const area = el('printArea');
+    area.innerHTML = receiptHtml(o);
+    window.print();
+  },
+
+  exportReport() {
+    const kind = S.reportKind || 'today';
+    const r = reportData(kind);
+    const rows = [['Order ID', 'Date', 'Customer', 'Phone', 'Payment', 'Delivery', 'Items', 'Total']];
+    for (const o of r.list) {
+      const items = (o.items || []).map((it) => `${it.qty}x ${it.name}`).join('; ');
+      rows.push([
+        o.id, o.createdAt || '', o.customerName || '', o.phone || '',
+        o.payment || '', o.delivery ? 'Delivery' : 'Pickup', items,
+        Number(o.total || 0).toFixed(2),
+      ]);
+    }
+    const csv = rows.map((r) => r.map((c) => '"' + String(c).replace(/"/g, '""') + '"').join(',')).join('\r\n');
+    const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `ky-report-${kind}-${dayKey(new Date())}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    toast('CSV downloaded');
   },
 
   closeModal() { el('modal').innerHTML = ''; },

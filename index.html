@@ -84,7 +84,7 @@ img{display:block}
 .page-head h1{font-size:20px;font-weight:800;margin:0;flex:1}
 .back{font-size:28px;line-height:1;color:var(--red);padding:0 6px;margin-top:-4px}
 .refresh{font-size:20px;color:var(--red);padding:6px}
-.list{padding:0 14px;display:flex;flex-direction:column;gap:10px}
+.list{padding:0 14px calc(78px + var(--safe-b));display:flex;flex-direction:column;gap:10px}
 
 .row-card{background:#fff;border-radius:14px;padding:11px;display:flex;gap:10px;align-items:flex-start}
 .row-card.click:active{background:#FCFAF8}
@@ -199,12 +199,50 @@ img{display:block}
 .modal-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:6px}
 .btn-text{padding:9px 14px;font-size:13.5px;color:#5E5852;border-radius:9px}
 .btn-text.bold{color:var(--red);font-weight:700}
+
+/* ---------- receipt / report ---------- */
+.money-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.money-tile{background:var(--bg);border-radius:11px;padding:10px 12px}
+.money-tile .k{font-size:10.5px;color:var(--muted);font-weight:600;letter-spacing:.2px}
+.money-tile .v{font-size:17px;font-weight:800;margin-top:2px}
+.bar-row{display:flex;align-items:center;gap:8px;font-size:11.5px;padding:3px 0}
+.bar-row .bl{width:82px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.bar-track{flex:1;height:7px;background:var(--line);border-radius:4px;overflow:hidden}
+.bar-fill{height:100%;background:var(--red);border-radius:4px}
+.bar-row .bv{width:62px;text-align:right;font-weight:700}
+.seg{display:flex;background:var(--line);border-radius:10px;padding:3px;gap:3px;margin:0 0 12px}
+.seg button{flex:1;border:0;background:transparent;padding:8px 0;border-radius:8px;
+  font-size:12px;font-weight:700;color:var(--muted);font-family:inherit}
+.seg button.on{background:#fff;color:var(--txt);box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.mini-btn{border:0;background:var(--bg);border-radius:9px;padding:8px 11px;font-size:12px;
+  font-weight:700;color:var(--txt);font-family:inherit;cursor:pointer}
+.mini-btn.red{background:var(--red);color:#fff}
+#printArea{display:none}
+.receipt{width:80mm;padding:2mm 0;color:#000;background:#fff;
+  font-family:"Courier New",ui-monospace,monospace;font-size:12px;line-height:1.5}
+.receipt h2{text-align:center;font-size:15px;margin:0 0 2px;letter-spacing:.5px}
+.receipt .r-sub{text-align:center;font-size:11px;margin-bottom:8px}
+.receipt .r-hr{border-top:1px dashed #000;margin:7px 0}
+.receipt .r-row{display:flex;justify-content:space-between;gap:8px}
+.receipt .r-row .r-n{flex:1;word-break:break-word}
+.receipt .r-row .r-q{width:34px;text-align:center}
+.receipt .r-row .r-a{width:62px;text-align:right}
+.receipt .r-big{font-size:14px;font-weight:700}
+.receipt .r-c{text-align:center}
+.receipt .r-small{font-size:10.5px}
+@media print{
+  html,body{background:#fff!important}
+  body>*:not(#printArea){display:none!important}
+  #printArea{display:block!important;position:static;padding:0;margin:0}
+  .receipt{width:72mm;margin:0 auto}
+}
 </style>
 </head>
 <body>
 <div id="app"></div>
 <div id="modal"></div>
 <div id="toast" class="toast"></div>
+<div id="printArea"></div>
 <script type="module" src="app.js"></script>
 <script>
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
