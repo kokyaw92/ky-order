@@ -1,6 +1,7 @@
 import {
   money, ago, statusOf, STATUS,
   getShop, listProducts, listOrders, createOrder, setOrderStatus, deleteOrder,
+  updateProductStock, updateProductCost, updateProductAvailable, updateShopField,
   openWhatsApp, deviceId, loadCart, saveCart,
   getStoredPin, storePin, isSeller, setSeller, savedCustomer, saveCustomer,
   storagePersistent,
@@ -21,6 +22,12 @@ const S = {
   seller: isSeller(),
   orderFilter: null,
   reportKind: 'today',
+  stockFilter: 'all',
+  invEdit: null,
+  // 暂时隐藏「库存 / 利润」模块（数据仍在，随时可以打开）
+  feat: { stock: false, profit: false },
+  // 小票纸张：58mm 为默认（热敏小票机），可选 80mm
+  paper: (() => { try { return localStorage.getItem('ky_paper') || '58'; } catch { return '58'; } })(),
   checkout: {
     delivery: true,
     payment: 'Cash on delivery',
@@ -90,11 +97,17 @@ function scheduleRetry() {
 }
 
 function pruneCart() {
-  const ids = new Set(S.products.map((p) => p.id));
   let changed = false;
   for (const k of Object.keys(S.cart)) {
-    if (!ids.has(k)) {
+    const p = productById(k);
+    if (!p || !canBuy(p)) {
       delete S.cart[k];
+      changed = true;
+      continue;
+    }
+    const lim = maxFor(p);
+    if (lim >= 0 && S.cart[k] > lim) {
+      S.cart[k] = lim;
       changed = true;
     }
   }
@@ -125,19 +138,171 @@ function visibleOrders() {
     : S.orders.filter((o) => o.deviceId === deviceId());
 }
 
+/* ---------- stock & cost helpers (库存 / 成本) ---------- */
+
+// -1 means "not tracked" (same convention as the Android app)
+const isTracked = (p) => p && typeof p.stock === 'number' && p.stock >= 0;
+const stockOf = (p) => (isTracked(p) ? p.stock : -1);
+const costOf = (p) => (p && typeof p.cost === 'number' && p.cost >= 0 ? p.cost : null);
+const unitOf = (p) => (p && p.unit) || 'pcs';
+
+function stockState(p) {
+  if (!isTracked(p)) return 'untracked';       // 未设置 / 不限量
+  const a = availStock(p);
+  if (a <= 0) return 'out';                    // 缺货
+  if (a <= 5) return 'low';                    // 快没了
+  return 'ok';
+}
+
+// a product can be ordered only when it is marked available and (if tracked) has stock
+function canBuy(p) {
+  if (!p) return false;
+  if (p.available === false) return false;
+  if (isTracked(p) && p.stock <= 0) return false;
+  return true;
+}
+
+function soldOut(p) {
+  return p.available === false || (isTracked(p) && p.stock <= 0) || !canBuy(p);
+}
+
+function lowStockList() {
+  return S.products.filter((p) => {
+    const st = stockState(p);
+    return st === 'out' || st === 'low';
+  }).sort((a, b) => availStock(a) - availStock(b));
+}
+
+// products that are already out of stock, or will be after pending orders
+function deficitsList() {
+  return S.products
+    .map((p) => ({ p, stock: availStock(p) }))
+    .filter((x) => isTracked(x.p) && x.stock <= 0)
+    .sort((a, b) => a.stock - b.stock);
+}
+
+function toStockStr(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? String(Math.trunc(n)) : '';
+}
+
+function stockLabel(p) {
+  if (!isTracked(p)) return '不限量';
+  const a = availStock(p);
+  const unit = unitOf(p);
+  if (a <= 0) return `缺货 (${p.stock} ${unit})`;
+  return `${a} ${unit}`;
+}
+
+// qty of this product sitting in orders that have not been delivered yet (NEW / PACKED).
+// Stock is deducted when the order is placed, so the on-hand number already excludes
+// them — this is only used to show the seller "pending" context in the stock page.
+function pendingQty(id) {
+  let n = 0;
+  for (const o of S.orders) {
+    if (o.status !== 0 && o.status !== 1) continue;
+    for (const it of (o.items || [])) {
+      const p = findProductByName(it.name);
+      if (p && p.id === id) n += Number(it.qty || 0);
+    }
+  }
+  return n;
+}
+
+// what the seller sees as "available": on-hand stock, never negative
+function availStock(p) {
+  if (!isTracked(p)) return -1;
+  return Math.max(0, p.stock);
+}
+
+function findProductByName(name) {
+  const n = String(name || '').trim().toLowerCase();
+  if (!n) return null;
+  return S.products.find((p) => String(p.name || '').trim().toLowerCase() === n) || null;
+}
+
+function itemLine(it) {
+  const qty = Number(it.qty || 0);
+  const subtotal = Number(it.subtotal ?? (it.price * qty) ?? 0);
+  const p = findProductByName(it.name);
+  const c = p ? costOf(p) : null;
+  return {
+    qty,
+    subtotal,
+    cost: c == null ? null : c * qty,
+    hasCost: c != null,
+  };
+}
+
+// order profit: sales − (unit cost × qty). Delivery fee stays in sales, not a cost.
+function orderProfit(o) {
+  let cost = 0;
+  let missing = false;
+  for (const it of (o.items || [])) {
+    const l = itemLine(it);
+    if (l.hasCost) cost += l.cost;
+    else missing = true;
+  }
+  const total = Number(o.total || 0);
+  return {
+    sales: total,
+    cost,
+    profit: total - cost,
+    missing,
+    full: !missing,
+  };
+}
+
 /* ============================ cart actions ============================ */
 
+function maxFor(p) {
+  // -1 = unlimited
+  return isTracked(p) ? Math.max(0, p.stock) : -1;
+}
+
 function addToCart(p, qty = 1) {
-  S.cart[p.id] = (S.cart[p.id] || 0) + qty;
+  if (!canBuy(p)) { toast('Sorry, this item is sold out'); return; }
+  const cur = S.cart[p.id] || 0;
+  const lim = maxFor(p);
+  let next = cur + qty;
+  if (lim >= 0 && next > lim) {
+    next = lim;
+    if (cur >= lim) { toast(`Only ${lim} ${unitOf(p)} left`); return; }
+    toast(`Only ${lim} ${unitOf(p)} left`);
+  }
+  S.cart[p.id] = next;
   saveCart(S.cart);
   paint();
 }
 
 function setQty(id, qty) {
+  const p = productById(id);
   if (qty <= 0) delete S.cart[id];
-  else S.cart[id] = qty;
+  else {
+    const lim = p ? maxFor(p) : -1;
+    S.cart[id] = lim >= 0 ? Math.min(qty, lim) : qty;
+  }
   saveCart(S.cart);
   paint();
+}
+
+// after a successful order, reduce stock for every tracked product that was bought
+async function deductStock(lines) {
+  const jobs = [];
+  for (const l of lines) {
+    if (!isTracked(l.p)) continue;
+    const before = l.p.stock;
+    const after = Math.max(0, before - l.qty);
+    l.p.stock = after;
+    jobs.push(updateProductStock(l.p.id, after).catch((e) => {
+      console.warn('stock sync failed', l.p.id, e);
+      l.p.stock = before; // put back if the write failed
+    }));
+  }
+  if (jobs.length) {
+    await Promise.all(jobs);
+    paint();
+  }
 }
 
 /* ============================ views ============================ */
@@ -163,6 +328,7 @@ function paint() {
     case 'order': body = orderDetailView(); break;
     case 'admin': body = adminView(); break;
     case 'report': body = reportsView(); break;
+    case 'stock': body = S.feat.stock ? stockView() : adminView(); break;
     default: body = shopView();
   }
   el('app').innerHTML = body + navBar();
@@ -239,18 +405,26 @@ function productCard(p) {
   const img = p.photo
     ? `<img class="p-img" src="${p.photo}" alt="">`
     : `<div class="p-emoji">${esc(p.emoji || '📦')}</div>`;
-  return `<div class="card">
+  const st = stockState(p);
+  const off = soldOut(p);
+  const left = (S.feat.stock && isTracked(p))
+    ? (st === 'out'
+      ? `<div class="stock-pill out">Out of stock</div>`
+      : `<div class="stock-pill ${st === 'low' ? 'low' : ''}">Left ${p.stock} ${esc(unitOf(p))}</div>`)
+    : '';
+  return `<div class="card${off ? ' is-off' : ''}">
     <div class="p-top">
       ${img}
-      ${p.available === false ? '<div class="soldout">SOLD OUT</div>' : ''}
+      ${off ? '<div class="soldout">SOLD OUT</div>' : ''}
       ${qty > 0 ? `<div class="badge-cart">${qty} in cart</div>` : ''}
     </div>
     <div class="p-body">
       <div class="p-name">${esc(p.name)}</div>
       <div class="p-unit">/ ${esc(p.unit || 'pcs')}</div>
+      ${left}
       <div class="p-row">
         <span class="p-price">${money(p.price)}</span>
-        <button class="add" ${p.available === false ? 'disabled' : ''}
+        <button class="add" ${off ? 'disabled' : ''}
           onclick="App.add('${p.id}')">+</button>
       </div>
     </div>
@@ -275,19 +449,24 @@ function cartView() {
   }
   return `<div class="page-head"><h1>My Cart</h1></div>
     <div class="list">
-      ${lines.map((l) => `<div class="row-card">
+      ${lines.map((l) => {
+        const lim = maxFor(l.p);
+        const maxed = lim >= 0 && l.qty >= lim;
+        const stockTxt = (S.feat.stock && isTracked(l.p)) ? ` · only ${lim} ${esc(unitOf(l.p))} left` : '';
+        return `<div class="row-card">
         <div class="thumb">${l.p.photo ? `<img src="${l.p.photo}" alt="">` : `<span>${esc(l.p.emoji || '📦')}</span>`}</div>
         <div class="grow">
           <div class="row-name">${esc(l.p.name)}</div>
-          <div class="row-sub">${money(l.p.price)} each</div>
+          <div class="row-sub">${money(l.p.price)} each${stockTxt}</div>
           <div class="row-total">${money(l.p.price * l.qty)}</div>
         </div>
         <div class="stepper">
-          <button onclick="App.qty('${l.p.id}',${l.qty + 1})">+</button>
+          <button ${maxed ? 'disabled' : ''} onclick="App.qty('${l.p.id}',${l.qty + 1})">+</button>
           <span>${l.qty}</span>
           <button onclick="App.qty('${l.p.id}',${l.qty - 1})">−</button>
         </div>
-      </div>`).join('')}
+      </div>`;
+      }).join('')}
     </div>
     <div class="sticky-bottom">
       <div class="sub-row"><span>Subtotal</span><b>${money(cartTotal())}</b></div>
@@ -416,6 +595,7 @@ function orderDetailView() {
         ${(o.items || []).map((it) => `<div class="sum-row"><span>${it.qty} × ${esc(it.name)}</span><b>${money(it.subtotal)}</b></div>`).join('')}
         <div class="divider"></div>
         <div class="sum-row total"><span>Total</span><b>${money(o.total)}</b></div>
+        ${S.seller && S.feat.profit ? orderProfitBlock(o) : ''}
       </div>
       ${S.seller ? `<div class="card-box">
         <div class="box-title">Status</div>
@@ -463,6 +643,14 @@ function reportOrders(kind) {
   });
 }
 
+function orderProfitBlock(o) {
+  const pr = orderProfit(o);
+  return `<div class="divider"></div>
+    <div class="order-profit"><span>Cost 成本</span><b>${money(pr.cost)}</b></div>
+    <div class="order-profit"><span>Profit 利润</span><b>${money(pr.profit)}</b></div>
+    ${pr.missing ? `<div class="hint-sm red">⚠ 有商品没填进货价，利润只扣了已填成本的部分。</div>` : ''}`;
+}
+
 function reportData(kind) {
   const list = reportOrders(kind);
   const total = list.reduce((a, o) => a + Number(o.total || 0), 0);
@@ -471,24 +659,39 @@ function reportData(kind) {
   const byDay = {};
   const byItem = {};
   const byPay = {};
+  let cost = 0;
+  let costMissing = 0;   // items without a cost set (profit not counted for them)
+  let costComplete = true;
   for (const o of list) {
     const d = dayKey(o.createdAt);
-    byDay[d] = byDay[d] || { total: 0, count: 0 };
+    byDay[d] = byDay[d] || { total: 0, count: 0, cost: 0 };
     byDay[d].total += Number(o.total || 0);
     byDay[d].count++;
     const pay = o.payment || 'Unknown';
     byPay[pay] = (byPay[pay] || 0) + Number(o.total || 0);
     for (const it of (o.items || [])) {
       const k = it.name || 'Item';
-      byItem[k] = byItem[k] || { qty: 0, total: 0 };
-      byItem[k].qty += Number(it.qty || 0);
-      byItem[k].total += Number(it.subtotal ?? (it.price * it.qty) ?? 0);
+      const l = itemLine(it);
+      byItem[k] = byItem[k] || { qty: 0, total: 0, cost: 0, missing: false };
+      byItem[k].qty += l.qty;
+      byItem[k].total += l.subtotal;
+      if (l.hasCost) {
+        byItem[k].cost += l.cost;
+        cost += l.cost;
+        byDay[d].cost += l.cost;
+      } else {
+        byItem[k].missing = true;
+        costMissing++;
+        costComplete = false;
+      }
     }
   }
+  const profit = total - cost;
+  const margin = total > 0 ? (profit / total) * 100 : 0;
   const days = Object.entries(byDay).sort((a, b) => a[0] < b[0] ? -1 : 1);
   const items = Object.entries(byItem).sort((a, b) => b[1].total - a[1].total);
   const pays = Object.entries(byPay).sort((a, b) => b[1] - a[1]);
-  return { list, total, count, avg, days, items, pays };
+  return { list, total, count, avg, days, items, pays, cost, profit, margin, costMissing, costComplete };
 }
 
 function reportsView() {
@@ -511,7 +714,8 @@ function reportsView() {
       <span class="bl" title="${esc(name)}">${esc(name)}</span>
       <div class="bar-track"><div class="bar-fill" style="width:${Math.round(x.total / maxItem * 100)}%"></div></div>
       <span class="bv">${x.qty} ×</span>
-    </div>`).join('') : '<div class="empty-s">No items yet</div>';
+    </div>
+    ${S.feat.profit && !x.missing ? `<div class="bar-sub">成本 ${money(x.cost)} · 利润 ${money(x.total - x.cost)}</div>` : ''}`).join('') : '<div class="empty-s">No items yet</div>';
 
   return `<div class="page-head"><h1>Report</h1>
       <button class="refresh" onclick="App.reload()">⟳</button></div>
@@ -521,11 +725,16 @@ function reportsView() {
           <button class="${kind === k ? 'on' : ''}" onclick="App.setReport('${k}')">${labels[k]}</button>`).join('')}
       </div>
       <div class="money-grid">
-        <div class="money-tile"><div class="k">SALES</div><div class="v">${money(r.total)}</div></div>
-        <div class="money-tile"><div class="k">ORDERS</div><div class="v">${r.count}</div></div>
-        <div class="money-tile"><div class="k">AVG ORDER</div><div class="v">${money(r.avg)}</div></div>
-        <div class="money-tile"><div class="k">ITEMS SOLD</div><div class="v">${r.items.reduce((a, [, x]) => a + x.qty, 0)}</div></div>
+        <div class="money-tile"><div class="k">SALES 销售额</div><div class="v">${money(r.total)}</div></div>
+        ${S.feat.profit ? `<div class="money-tile"><div class="k">COST 成本</div><div class="v">${money(r.cost)}</div></div>
+        <div class="money-tile profit-tile"><div class="k">PROFIT 利润</div><div class="v">${money(r.profit)}</div></div>
+        <div class="money-tile"><div class="k">MARGIN 毛利率</div><div class="v">${r.total > 0 ? r.margin.toFixed(1) + '%' : '—'}</div></div>` : ''}
+        <div class="money-tile"><div class="k">ORDERS 订单数</div><div class="v">${r.count}</div></div>
+        <div class="money-tile"><div class="k">AVG ORDER 客单价</div><div class="v">${money(r.avg)}</div></div>
+        <div class="money-tile"><div class="k">ITEMS SOLD 售出件数</div><div class="v">${r.items.reduce((a, [, x]) => a + x.qty, 0)}</div></div>
       </div>
+      ${S.feat.profit && !r.costComplete ? `<div class="warn-box">⚠️ ${r.costMissing} 项商品还没填成本（进货价）。
+        PROFIT 只扣了已填成本的商品，会偏大。到 Admin → 库存管理 补上进货价就准确了。</div>` : ''}
       <div class="card-box">
         <div class="box-title">Sales by day</div>
         ${dayBars}
@@ -551,19 +760,24 @@ function reportsView() {
 
 function receiptHtml(o) {
   const shop = S.shop || {};
+  // 58mm thermal receipts are ~32 characters wide — keep each item to 3 short lines.
   const lines = (o.items || []).map((it) => `
-    <div class="r-row">
-      <span class="r-n">${esc(it.name)}</span>
-      <span class="r-q">${it.qty}</span>
-      <span class="r-a">${Number(it.price).toFixed(2)}</span>
-      <span class="r-a">${Number(it.subtotal ?? it.price * it.qty).toFixed(2)}</span>
+    <div class="r-item">
+      <div class="r-iname">${esc(it.name)}</div>
+      <div class="r-irow">
+        <span class="r-iq">${it.qty} × ${Number(it.price).toFixed(2)}</span>
+        <span class="r-ia">${Number(it.subtotal ?? it.price * it.qty).toFixed(2)}</span>
+      </div>
     </div>`).join('');
   const dt = new Date(o.createdAt);
   const ds = isNaN(dt) ? '' : `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
   const fee = Math.max(0, Number(o.total || 0) - (o.items || []).reduce((a, it) => a + Number(it.subtotal ?? it.price * it.qty ?? 0), 0));
+  // 固定注册号码（如需更改，到 Admin 的 NO. PENDAFTARAN 修改）
+  const reg = String(shop.ssm || '').trim() || '202603334888 (003919056-H)';
   return `<div class="receipt">
-    <h2>${esc(shop.name || 'KY Enterprise')}</h2>
-    <div class="r-sub">${esc(shop.whatsapp || '')}</div>
+    <h2>KY TRADING</h2>
+    <div class="r-reg">NO. PENDAFTARAN: ${esc(reg)}</div>
+    ${shop.whatsapp ? `<div class="r-sub">Tel: ${esc(shop.whatsapp)}</div>` : ''}
     <div class="r-hr"></div>
     <div class="r-row"><span>Order</span><span>${esc(o.id)}</span></div>
     <div class="r-row"><span>Date</span><span>${ds}</span></div>
@@ -571,8 +785,7 @@ function receiptHtml(o) {
     <div class="r-row"><span>Phone</span><span>${esc(o.phone)}</span></div>
     <div class="r-row"><span>Method</span><span>${o.delivery ? 'Delivery' : 'Self pickup'}</span></div>
     <div class="r-hr"></div>
-    <div class="r-row"><span class="r-n">Item</span><span class="r-q">Qty</span>
-      <span class="r-a">Price</span><span class="r-a">Total</span></div>
+    <div class="r-row r-head"><span class="r-n">Item</span><span>Qty × Price</span><span>Amount</span></div>
     <div class="r-hr"></div>
     ${lines}
     <div class="r-hr"></div>
@@ -590,26 +803,35 @@ function receiptHtml(o) {
 
 function adminView() {
   const newCount = S.orders.filter((o) => o.status === 0).length;
+  const ssm = String(S.shop.ssm || '').trim();
   return `<div class="page-head"><h1>Admin</h1></div>
     <div class="list">
       <div class="card-box">
         <div class="box-title">Shop</div>
         <div class="kv"><span>Name</span><b>${esc(S.shop.name)}</b></div>
+        <div class="kv"><span>NO. PENDAFTARAN</span><b>202603334888 (003919056-H)
+          <button class="mini-btn" style="margin-left:6px" onclick="App.editSsm()">✎ 编辑</button></b></div>
         <div class="kv"><span>WhatsApp</span><b>${esc(S.shop.whatsapp || '—')}</b></div>
         <div class="kv"><span>Products</span><b>${S.products.length}</b></div>
         <div class="kv"><span>Orders</span><b>${S.orders.length} (${newCount} new)</b></div>
       </div>
       <div class="card-box">
-        <div class="box-title">Sales</div>
-        <button class="btn-primary" style="margin-bottom:8px" onclick="App.go('report')">📊 View sales report</button>
+        <div class="box-title">Sales 销售</div>
+        <button class="btn-primary" style="margin-bottom:8px" onclick="App.go('report')">📊 Report — sales report</button>
         <div class="hint-sm">See how much you sold today, this week, this month or all time.
-          Also see which products sell best and download the data as a spreadsheet (CSV).</div>
+          Download the data as a spreadsheet (CSV).</div>
+      </div>
+      <div class="card-box">
+        <div class="box-title">Receipt 小票</div>
+        <div class="kv"><span>Paper size 纸张</span><b>${S.paper === '80' ? '80mm' : '58mm'} 小票</b></div>
+        <div class="hint-sm">默认 58mm 热敏小票纸（蓝牙小票机）。如果你的打印机用 80mm 纸，
+          点下面切换。</div>
+        <button class="btn-ghost" onclick="App.togglePaper()">切换为 ${S.paper === '80' ? '58mm' : '80mm'}</button>
       </div>
       <div class="card-box">
         <div class="box-title">Tip</div>
-        <div class="hint-sm">To edit products, photos, prices or the shop name,
-          use the Android app on your phone. Everything you change there shows up
-          here automatically.</div>
+        <div class="hint-sm">To edit product names, photos or prices, use the Android app.
+          Everything you change there shows up here automatically.</div>
       </div>
       <div class="card-box">
         <div class="box-title">Seller mode</div>
@@ -617,6 +839,161 @@ function adminView() {
       </div>
     </div>
     <div style="height:24px"></div>`;
+}
+
+/* ---------- stock management (库存管理) ---------- */
+
+async function saveStock(p, n) {
+  const before = p.stock;
+  p.stock = n;
+  paint();
+  try {
+    await updateProductStock(p.id, n);
+    toast('库存已保存');
+    if (n > 0 && p.available === false) {
+      // restocking a product that the seller had switched off brings it back on sale
+      await updateProductAvailable(p.id, true).then(() => { p.available = true; toast('库存已保存，已恢复上架'); }).catch(() => {});
+      paint();
+    }
+  } catch (e) {
+    p.stock = before;
+    paint();
+    toast('保存失败，请检查网络');
+    console.error(e);
+  }
+  pruneCart();
+}
+
+async function saveCost(p, raw) {
+  const txt = String(raw || '').trim();
+  if (txt === '') {
+    const before = p.cost;
+    p.cost = -1;
+    paint();
+    try {
+      await updateProductCost(p.id, -1);
+      toast('成本已清除');
+    } catch (e) {
+      p.cost = before;
+      paint();
+      toast('保存失败，请检查网络');
+    }
+    return;
+  }
+  const n = Number(txt);
+  if (!Number.isFinite(n) || n < 0) { toast('请输入正确的价格'); return; }
+  const before = p.cost;
+  p.cost = Math.round(n * 100) / 100;
+  paint();
+  try {
+    await updateProductCost(p.id, p.cost);
+    toast('成本已保存');
+  } catch (e) {
+    p.cost = before;
+    paint();
+    toast('保存失败，请检查网络');
+    console.error(e);
+  }
+}
+
+async function toggleAvailable(p) {
+  const before = p.available;
+  const next = before === false;
+  p.available = next;
+  paint();
+  try {
+    await updateProductAvailable(p.id, next);
+    toast(next ? '已恢复上架' : '已下架');
+  } catch (e) {
+    p.available = before;
+    paint();
+    toast('保存失败，请检查网络');
+  }
+}
+
+
+
+function stockView() {
+  const filter = S.stockFilter || 'all';
+  const all = S.products;
+  const list = all.filter((p) => {
+    if (filter === 'tracked') return isTracked(p);
+    if (filter === 'untracked') return !isTracked(p);
+    if (filter === 'low') return isTracked(p) && availStock(p) <= 5;
+    if (filter === 'nocost') return costOf(p) == null;
+    return true;
+  });
+  const counts = {
+    all: all.length,
+    tracked: all.filter(isTracked).length,
+    untracked: all.filter((p) => !isTracked(p)).length,
+    low: all.filter((p) => isTracked(p) && availStock(p) <= 5).length,
+    nocost: all.filter((p) => costOf(p) == null).length,
+  };
+  const tabs = [
+    ['all', 'All', counts.all],
+    ['low', 'Low / Out', counts.low],
+    ['tracked', 'Tracked', counts.tracked],
+    ['untracked', 'Not tracked', counts.untracked],
+    ['nocost', 'No cost', counts.nocost],
+  ];
+  const rows = list.length ? list.map(stockRow).join('')
+    : '<div class="empty"><div class="empty-ico">📦</div>No products</div>';
+
+  return `<div class="page-head"><button class="back" onclick="App.go('admin')">‹</button>
+      <h1>Stock 库存</h1>
+      <button class="refresh" onclick="App.reload()">⟳</button></div>
+    <div class="list">
+      <div class="filters" style="padding:0 0 2px">
+        ${tabs.map(([k, lb, n]) => `
+          <button class="chip ${filter === k ? 'on' : ''}"
+            onclick="App.setStockFilter('${k}')">${lb} ${n}</button>`).join('')}
+      </div>
+      <div class="hint-sm" style="padding:0 2px 2px">
+        设了数字才追踪库存（按商品单位，如 ctn 箱 / pcs 个）。填 0 = 显示 SOLD OUT 不能下单。
+        右下角 − / + 调库存，点「⚙」改进货价。
+      </div>
+      ${rows}
+    </div>
+    <div style="height:24px"></div>`;
+}
+
+function stockRow(p) {
+  const tracked = isTracked(p);
+  const st = stockState(p);
+  const cost = costOf(p);
+  const pending = pendingQty(p.id);
+  const marg = cost != null && Number(p.price) > 0
+    ? (((Number(p.price) - cost) / Number(p.price)) * 100).toFixed(0) + '%' : null;
+  const badgeCls = st === 'out' ? 'red' : st === 'low' ? 'amber' : tracked ? 'green' : 'grey';
+  const badgeTxt = st === 'out' ? 'OUT 缺货' : st === 'low' ? 'LOW 快没了' : tracked ? 'IN STOCK' : '不限量';
+  return `<div class="stock-card ${st === 'out' ? 'is-out' : ''}">
+    <div class="stock-head">
+      <div class="grow">
+        <div class="row-name">${esc(p.name)}</div>
+        <div class="row-sub">${money(p.price)} / ${esc(unitOf(p))} ·
+          ${cost != null ? `cost ${money(cost)}` : '<span class="red">cost 未填</span>'}
+          ${marg ? ` · profit ${marg}` : ''}</div>
+      </div>
+      <span class="st-badge ${badgeCls}">${badgeTxt}</span>
+    </div>
+    <div class="stock-ctrl">
+      ${tracked
+        ? `<button class="mini-btn sq" onclick="App.stockAdj('${p.id}',-1)">−</button>
+           <input class="stock-input" type="number" inputmode="numeric" value="${p.stock}"
+             onchange="App.setStock('${p.id}', this.value)">
+           <button class="mini-btn sq" onclick="App.stockAdj('${p.id}',1)">+</button>
+           <span class="stock-unit">${esc(unitOf(p))}</span>
+           <button class="mini-btn sq" onclick="App.stockAdj('${p.id}',10)" title="+10">+10</button>`
+        : `<button class="mini-btn red" onclick="App.startTracking('${p.id}')">开始追踪库存</button>`}
+      <button class="mini-btn" style="margin-left:auto" onclick="App.editCost('${p.id}')">⚙ 进货价</button>
+      ${tracked ? `<button class="mini-btn" onclick="App.stopTracking('${p.id}')" title="停止追踪">🚫</button>` : ''}
+    </div>
+    ${tracked ? `<div class="stock-foot">
+      ${pending ? `有待处理订单 ${pending} ${esc(unitOf(p))} · ` : ''}
+      ${cost != null ? `库存值 ${money(Math.max(0, p.stock) * cost)}` : ''}
+    </div>` : ''}
+  </div>`;
 }
 
 /* ---------- bottom nav ---------- */
@@ -630,7 +1007,7 @@ function navBar() {
   if (S.seller) items.push(['admin', '⚙️', 'Admin']);
   return `<nav class="nav">
     ${items.map(([key, ico, lb, badge]) => `
-      <button class="nav-item ${S.tab === key || (S.tab === 'order' && key === 'orders') || (S.tab === 'checkout' && key === 'cart') || (S.tab === 'success' && key === 'cart') ? 'on' : ''}"
+      <button class="nav-item ${S.tab === key || (S.tab === 'order' && key === 'orders') || (S.tab === 'checkout' && key === 'cart') || (S.tab === 'success' && key === 'cart') || ((S.tab === 'stock' || S.tab === 'report') && key === 'admin') || key === S.tab ? 'on' : ''}"
         onclick="App.go('${key}')">
         <span class="nav-ico">${ico}${badge ? `<i class="nav-badge">${badge}</i>` : ''}</span>
         <span class="nav-lb">${lb}</span>
@@ -643,6 +1020,11 @@ function renderToast() {
   if (!t) return;
   t.textContent = S.toast;
   t.className = 'toast' + (S.toast ? ' show' : '');
+}
+
+/* apply paper size class on boot (58mm default, 80mm optional) */
+if (typeof document !== 'undefined') {
+  document.body.classList.toggle('paper-80', S.paper === '80');
 }
 
 /* ============================ seller unlock ============================ */
@@ -679,6 +1061,7 @@ window.App = {
   reload: loadAll,
 
   go(tab) {
+    if (tab === 'stock' && !S.feat.stock) tab = 'admin';
     S.tab = tab;
     if (tab === 'checkout') {
       const c = savedCustomer();
@@ -727,6 +1110,13 @@ window.App = {
     const lines = cartLines();
     if (!lines.length) return toast('Your cart is empty');
 
+    // re-check stock with the latest data before sending
+    for (const l of lines) {
+      if (!canBuy(l.p)) return toast(`${l.p.name} is sold out`);
+      const lim = maxFor(l.p);
+      if (lim >= 0 && l.qty > lim) return toast(`Only ${lim} ${unitOf(l.p)} of ${l.p.name} left`);
+    }
+
     const btn = document.querySelector('.btn-wa');
     if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
 
@@ -748,6 +1138,7 @@ window.App = {
       const saved = await createOrder(payload);
       S.lastOrder = saved;
       S.orders.unshift({ ...saved, status: 0 });
+      await deductStock(lines);
       S.cart = {};
       saveCart(S.cart);
       saveCustomer({ name: c.name.trim(), phone: c.phone.trim(), address: c.address.trim() });
@@ -835,6 +1226,32 @@ window.App = {
 
   setReport(k) { S.reportKind = k; paint(); },
 
+  editSsm() {
+    const cur = String(S.shop.ssm || '202603334888 (003919056-H)');
+    const ask = prompt('NO. PENDAFTARAN（SSM 注册号码）：\n留空 = 恢复默认', cur);
+    if (ask == null) return;
+    const v = String(ask).trim();
+    S.shop.ssm = v;
+    paint();
+    updateShopField('ssm', v).then(() => {
+      toast(v ? 'SSM 号码已保存' : 'SSM 号码已清除');
+    }).catch((e) => {
+      toast('保存失败，请检查网络');
+      console.error(e);
+    });
+  },
+
+  togglePaper() {
+    S.paper = S.paper === '80' ? '58' : '80';
+    try { localStorage.setItem('ky_paper', S.paper); } catch {}
+    document.body.classList.toggle('paper-80', S.paper === '80');
+    paint();
+    toast(S.paper === '80' ? '小票已切换为 80mm' : '小票已切换为 58mm');
+  },
+
+  printReceipt2(id) { this.printReceipt(id); },
+
+
   printReceipt(id) {
     const o = S.orders.find((x) => x.id === id);
     if (!o) return toast('Order not found');
@@ -847,14 +1264,21 @@ window.App = {
   exportReport() {
     const kind = S.reportKind || 'today';
     const r = reportData(kind);
-    const rows = [['Order ID', 'Date', 'Customer', 'Phone', 'Payment', 'Delivery', 'Items', 'Total']];
+    const rows = S.feat.profit
+      ? [['Order ID', 'Date', 'Customer', 'Phone', 'Payment', 'Delivery', 'Items', 'Total', 'Cost', 'Profit']]
+      : [['Order ID', 'Date', 'Customer', 'Phone', 'Payment', 'Delivery', 'Items', 'Total']];
     for (const o of r.list) {
       const items = (o.items || []).map((it) => `${it.qty}x ${it.name}`).join('; ');
-      rows.push([
+      const row = [
         o.id, o.createdAt || '', o.customerName || '', o.phone || '',
         o.payment || '', o.delivery ? 'Delivery' : 'Pickup', items,
         Number(o.total || 0).toFixed(2),
-      ]);
+      ];
+      if (S.feat.profit) {
+        const pr = orderProfit(o);
+        row.push(pr.cost.toFixed(2), pr.profit.toFixed(2));
+      }
+      rows.push(row);
     }
     const csv = rows.map((r) => r.map((c) => '"' + String(c).replace(/"/g, '""') + '"').join(',')).join('\r\n');
     const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
@@ -865,6 +1289,58 @@ window.App = {
     a.click();
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
     toast('CSV downloaded');
+  },
+
+  /* ---------- stock management ---------- */
+
+  setStockFilter(k) { S.stockFilter = k; paint(); },
+
+  async setStock(id, val) {
+    const p = productById(id);
+    if (!p) return;
+    const n = Math.trunc(Number(val));
+    if (!Number.isFinite(n)) { toast('请输入数字'); return; }
+    if (n < 0) { toast('库存不能小于 0'); return; }
+    await saveStock(p, n);
+  },
+
+  async stockAdj(id, delta) {
+    const p = productById(id);
+    if (!p) return;
+    const next = Math.max(0, (isTracked(p) ? p.stock : 0) + delta);
+    await saveStock(p, next);
+  },
+
+  async startTracking(id) {
+    const p = productById(id);
+    if (!p) return;
+    const ask = prompt(`开始追踪「${p.name}」的库存。\n现在有多少 ${unitOf(p)}？`, '0');
+    if (ask == null) return;
+    const n = Math.trunc(Number(ask));
+    if (!Number.isFinite(n) || n < 0) { toast('请输入 0 或更大的数字'); return; }
+    await saveStock(p, n);
+  },
+
+  async stopTracking(id) {
+    const p = productById(id);
+    if (!p) return;
+    if (!confirm(`停止追踪「${p.name}」的库存？\n之后这个商品会变成「不限量」，不再扣库存。`)) return;
+    await saveStock(p, -1);
+  },
+
+  editCost(id) {
+    const p = productById(id);
+    if (!p) return;
+    const cur = costOf(p);
+    const ask = prompt(`「${p.name}」的进货价（每 ${unitOf(p)}，RM）\n留空 = 清除成本`, cur == null ? '' : String(cur));
+    if (ask == null) return;
+    saveCost(p, ask);
+  },
+
+  markAvailable(id) {
+    const p = productById(id);
+    if (!p) return;
+    toggleAvailable(p);
   },
 
   closeModal() { el('modal').innerHTML = ''; },

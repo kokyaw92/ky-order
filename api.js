@@ -94,6 +94,15 @@ export async function getShop() {
   return fromFields(j.fields);
 }
 
+export async function updateShopField(field, value) {
+  const body = { fields: { [field]: toVal(value) } };
+  await req(`${BASE}/shops/${SHOP_ID}?key=${API_KEY}&updateMask.fieldPaths=${field}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
 export async function listProducts() {
   const out = [];
   let pageToken = '';
@@ -112,6 +121,31 @@ export async function listProducts() {
     return c !== 0 ? c : (a.name || '').localeCompare(b.name || '');
   });
   return out;
+}
+
+export async function updateProductStock(id, stock) {
+  await req(`${BASE}/shops/${SHOP_ID}/products/${id}?key=${API_KEY}&updateMask.fieldPaths=stock`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields: { stock: toVal(Math.max(-1, Math.trunc(stock))) } }),
+  });
+}
+
+export async function updateProductCost(id, cost) {
+  const v = cost < 0 ? -1 : Number(cost);
+  await req(`${BASE}/shops/${SHOP_ID}/products/${id}?key=${API_KEY}&updateMask.fieldPaths=cost`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields: { cost: { doubleValue: v } } }),
+  });
+}
+
+export async function updateProductAvailable(id, available) {
+  await req(`${BASE}/shops/${SHOP_ID}/products/${id}?key=${API_KEY}&updateMask.fieldPaths=available`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields: { available: toVal(!!available) } }),
+  });
 }
 
 export async function listOrders() {
