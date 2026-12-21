@@ -293,7 +293,7 @@ body.paper-80 .receipt .r-big{font-size:14px}
 <div id="modal"></div>
 <div id="toast" class="toast"></div>
 <div id="printArea"></div>
-<script type="module" src="app.js"></script>
+<script src="bundle.js"></script>
 <script>
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));

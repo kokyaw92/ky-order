@@ -1,5 +1,5 @@
-const CACHE = 'ky-order-v2';
-const ASSETS = ['./', './index.html', './app.js', './api.js', './manifest.json',
+const CACHE = 'ky-order-v3';
+const ASSETS = ['./', './index.html', './bundle.js', './manifest.json',
   './icon-180.png', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {

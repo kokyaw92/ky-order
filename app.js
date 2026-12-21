@@ -38,7 +38,7 @@ const S = {
 };
 
 const el = (id) => document.getElementById(id);
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
 ));
 
@@ -223,7 +223,7 @@ function findProductByName(name) {
 
 function itemLine(it) {
   const qty = Number(it.qty || 0);
-  const subtotal = Number(it.subtotal ?? (it.price * qty) ?? 0);
+  const subtotal = Number((it.subtotal != null ? it.subtotal : it.price * qty));
   const p = findProductByName(it.name);
   const c = p ? costOf(p) : null;
   return {
@@ -766,12 +766,12 @@ function receiptHtml(o) {
       <div class="r-iname">${esc(it.name)}</div>
       <div class="r-irow">
         <span class="r-iq">${it.qty} × ${Number(it.price).toFixed(2)}</span>
-        <span class="r-ia">${Number(it.subtotal ?? it.price * it.qty).toFixed(2)}</span>
+        <span class="r-ia">${Number(it.subtotal != null ? it.subtotal : it.price * it.qty).toFixed(2)}</span>
       </div>
     </div>`).join('');
   const dt = new Date(o.createdAt);
   const ds = isNaN(dt) ? '' : `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
-  const fee = Math.max(0, Number(o.total || 0) - (o.items || []).reduce((a, it) => a + Number(it.subtotal ?? it.price * it.qty ?? 0), 0));
+  const fee = Math.max(0, Number(o.total || 0) - (o.items || []).reduce((a, it) => a + Number(it.subtotal != null ? it.subtotal : (it.price * it.qty != null ? it.price * it.qty : 0)), 0));
   // 固定注册号码（如需更改，到 Admin 的 NO. PENDAFTARAN 修改）
   const reg = String(shop.ssm || '').trim() || '202603334888 (003919056-H)';
   return `<div class="receipt">
