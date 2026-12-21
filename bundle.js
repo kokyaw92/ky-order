@@ -1592,7 +1592,10 @@ window.App = {
     S.printOrder = o;
     const area = el('printArea');
     area.innerHTML = receiptHtml(o);
-    window.print();
+    // Ensure print area inherits current paper size before printing
+    document.body.classList.toggle('paper-80', S.paper === '80');
+    // Small delay so the printer dialog picks up the layout change
+    setTimeout(() => window.print(), 50);
   },
 
   exportReport() {

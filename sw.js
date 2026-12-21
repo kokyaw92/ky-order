@@ -1,4 +1,4 @@
-const CACHE = 'ky-order-v3';
+const CACHE = 'ky-order-v4';
 const ASSETS = ['./', './index.html', './bundle.js', './manifest.json',
   './icon-180.png', './icon-192.png', './icon-512.png'];
 
